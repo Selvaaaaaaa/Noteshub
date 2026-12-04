@@ -1,0 +1,224 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: NotesHub Serverless File-Sharing Stack (ap-south-1)
+Parameters:
+  NotificationEmail:
+    Type: String
+    Description: Email address for new note alerts and Lambda error alarms
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 10
+    MemorySize: 128
+    Architectures:
+    - x86_64
+Resources:
+  WebBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      WebsiteConfiguration:
+        IndexDocument: index.html
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        IgnorePublicAcls: true
+        BlockPublicPolicy: false
+        RestrictPublicBuckets: false
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket:
+        Ref: WebBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+        - Effect: Allow
+          Principal: '*'
+          Action: s3:GetObject
+          Resource:
+            Fn::Sub: ${WebBucket.Arn}/*
+  FilesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+        - AllowedHeaders:
+          - '*'
+          AllowedMethods:
+          - GET
+          - PUT
+          AllowedOrigins:
+          - '*'
+          ExposedHeaders:
+          - ETag
+  NotesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName:
+        Fn::Sub: ${AWS::StackName}-Notes
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+      - AttributeName: noteId
+        AttributeType: S
+      KeySchema:
+      - AttributeName: noteId
+        KeyType: HASH
+  NewNoteTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName:
+        Fn::Sub: ${AWS::StackName}-NewNoteTopic
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Properties:
+      TopicArn:
+        Ref: NewNoteTopic
+      Protocol: email
+      Endpoint:
+        Ref: NotificationEmail
+  NotesHubHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      CorsConfiguration:
+        AllowOrigins:
+        - '*'
+        AllowHeaders:
+        - content-type
+        AllowMethods:
+        - GET
+        - POST
+        - OPTIONS
+  AddNoteFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: AddNoteFunction
+      Handler: add_note.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Ref: NotesTable
+          SNS_TOPIC_ARN:
+            Ref: NewNoteTopic
+      Policies:
+      - Statement:
+        - Effect: Allow
+          Action:
+          - dynamodb:PutItem
+          Resource:
+            Fn::GetAtt:
+            - NotesTable
+            - Arn
+        - Effect: Allow
+          Action:
+          - sns:Publish
+          Resource:
+            Ref: NewNoteTopic
+      Events:
+        AddNoteApi:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: NotesHubHttpApi
+            Path: /notes
+            Method: POST
+    Metadata:
+      SamResourceId: AddNoteFunction
+  ListNotesFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: ListNotesFunction
+      Handler: list_notes.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME:
+            Ref: NotesTable
+      Policies:
+      - Statement:
+        - Effect: Allow
+          Action:
+          - dynamodb:Scan
+          Resource:
+            Fn::GetAtt:
+            - NotesTable
+            - Arn
+      Events:
+        ListNotesApi:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: NotesHubHttpApi
+            Path: /notes
+            Method: GET
+    Metadata:
+      SamResourceId: ListNotesFunction
+  PresignFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: PresignFunction
+      Handler: presign.lambda_handler
+      Environment:
+        Variables:
+          FILES_BUCKET:
+            Ref: FilesBucket
+      Policies:
+      - Statement:
+        - Effect: Allow
+          Action:
+          - s3:PutObject
+          - s3:GetObject
+          Resource:
+            Fn::Sub: ${FilesBucket.Arn}/*
+      Events:
+        PresignApi:
+          Type: HttpApi
+          Properties:
+            ApiId:
+              Ref: NotesHubHttpApi
+            Path: /presign
+            Method: POST
+    Metadata:
+      SamResourceId: PresignFunction
+  AddNoteErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName:
+        Fn::Sub: ${AWS::StackName}-AddNoteErrors
+      AlarmDescription: Triggers when noteshub AddNoteFunction logs 1 or more errors
+        in 1 minute
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+      - Name: FunctionName
+        Value:
+          Ref: AddNoteFunction
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions:
+      - Ref: NewNoteTopic
+Outputs:
+  WebsiteURL:
+    Description: Public S3 Website URL for NotesHub frontend
+    Value:
+      Fn::GetAtt:
+      - WebBucket
+      - WebsiteURL
+  ApiEndpoint:
+    Description: HTTP API Invoke URL
+    Value:
+      Fn::Sub: https://${NotesHubHttpApi}.execute-api.${AWS::Region}.amazonaws.com
+  WebBucketName:
+    Description: S3 bucket for static frontend files
+    Value:
+      Ref: WebBucket
+  FilesBucketName:
+    Description: Private S3 bucket for PDF note uploads
+    Value:
+      Ref: FilesBucket
